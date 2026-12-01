@@ -4,7 +4,7 @@ const WEEK = ["日", "一", "二", "三", "四", "五", "六"];
 const ACTIVE = ["pending", "confirmed"];
 
 const DEFAULT_SETTINGS = {
-  shopName: "我的髮型工作室",
+  shopName: "MEI的髮型工作室",
   designerName: "",
   address: "",
   phone: "",
