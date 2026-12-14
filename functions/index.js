@@ -25,8 +25,27 @@ const str = (v, max = 200) => String(v ?? "").trim().slice(0, max);
 const docs = (snap) => snap.docs.map((d) => ({ id: d.id, ...d.data() }));
 
 // ---------- LINE ----------
+// 官方帳號已經接了其他系統時，不重發長期 token（會讓那套系統失效），
+// 改用 Channel ID + Channel secret 換「短期 token」（15 分鐘、可無限次發行、不影響其他 token）
+let cachedToken = { value: "", exp: 0 };
+async function lineToken() {
+  if (env("LINE_CHANNEL_ACCESS_TOKEN")) return env("LINE_CHANNEL_ACCESS_TOKEN");
+  const id = env("LINE_MESSAGING_CHANNEL_ID"), secret = env("LINE_CHANNEL_SECRET");
+  if (!id || !secret) return "";
+  if (cachedToken.value && Date.now() < cachedToken.exp) return cachedToken.value;
+  const r = await fetch("https://api.line.me/oauth2/v3/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "client_credentials", client_id: id, client_secret: secret }),
+  });
+  if (!r.ok) { console.error("LINE token failed", r.status, await r.text()); return ""; }
+  const j = await r.json();
+  cachedToken = { value: j.access_token, exp: Date.now() + Math.max(60, (j.expires_in || 900) - 120) * 1000 };
+  return cachedToken.value;
+}
+
 async function push(to, text) {
-  const token = env("LINE_CHANNEL_ACCESS_TOKEN");
+  const token = to ? await lineToken() : "";
   if (!token || !to) return;
   const r = await fetch("https://api.line.me/v2/bot/message/push", {
     method: "POST",
@@ -38,7 +57,7 @@ async function push(to, text) {
 
 // 本月訊息用量（免費方案 200 則）
 async function lineQuota() {
-  const token = env("LINE_CHANNEL_ACCESS_TOKEN");
+  const token = await lineToken();
   if (!token) return null;
   const h = { Authorization: `Bearer ${token}` };
   try {
@@ -543,7 +562,7 @@ const actions = {
   async admin_message({ customerId, text }) {
     const c = (await db.doc(`customers/${str(customerId, 100)}`).get()).data();
     if (!c?.lineUserId) throw new HttpError(400, "這位客人沒有綁定 LINE");
-    if (!env("LINE_CHANNEL_ACCESS_TOKEN")) throw new HttpError(500, "尚未設定 LINE");
+    if (!(await lineToken())) throw new HttpError(500, "尚未設定 LINE");
     await push(c.lineUserId, str(text, 2000));
     return { ok: true };
   },

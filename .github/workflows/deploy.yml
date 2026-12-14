@@ -51,6 +51,8 @@ jobs:
           SA: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
           ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
           LINE_CHANNEL_ACCESS_TOKEN: ${{ secrets.LINE_CHANNEL_ACCESS_TOKEN }}
+          LINE_CHANNEL_SECRET: ${{ secrets.LINE_CHANNEL_SECRET }}
+          LINE_MESSAGING_CHANNEL_ID: ${{ vars.LINE_MESSAGING_CHANNEL_ID || '2007309330' }}
           LINE_LOGIN_CHANNEL_ID: ${{ vars.LINE_LOGIN_CHANNEL_ID }}
           LIFF_ID: ${{ vars.LIFF_ID }}
           ADMIN_LINE_USER_ID: ${{ vars.ADMIN_LINE_USER_ID }}
@@ -64,6 +66,8 @@ jobs:
           {
             echo "ADMIN_PASSWORD=$(q "$ADMIN_PASSWORD")"
             echo "LINE_CHANNEL_ACCESS_TOKEN=$(q "$LINE_CHANNEL_ACCESS_TOKEN")"
+            echo "LINE_CHANNEL_SECRET=$(q "$LINE_CHANNEL_SECRET")"
+            echo "LINE_MESSAGING_CHANNEL_ID=$(q "$LINE_MESSAGING_CHANNEL_ID")"
             echo "LINE_LOGIN_CHANNEL_ID=$(q "$LINE_LOGIN_CHANNEL_ID")"
             echo "LIFF_ID=$(q "$LIFF_ID")"
             echo "ADMIN_LINE_USER_ID=$(q "$ADMIN_LINE_USER_ID")"

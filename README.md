@@ -45,7 +45,8 @@ https://console.cloud.google.com/iam-admin/serviceaccounts （先切到這個專
 |---|---|
 | `FIREBASE_SERVICE_ACCOUNT` | 上一步 .json 檔的全文 |
 | `ADMIN_PASSWORD` | 設計師後台密碼（建議英文＋數字） |
-| `LINE_CHANNEL_ACCESS_TOKEN` | 官方帳號 Messaging API 的 Channel access token |
+| `LINE_CHANNEL_ACCESS_TOKEN` | 官方帳號 Messaging API 的 Channel access token（官方帳號已接其他系統時**留空**，改填下一行） |
+| `LINE_CHANNEL_SECRET` | 官方帳號的 Channel secret；配合變數 `LINE_MESSAGING_CHANNEL_ID`，系統會自己換短期 token，不會讓其他系統的 token 失效 |
 
 **Variables**
 
