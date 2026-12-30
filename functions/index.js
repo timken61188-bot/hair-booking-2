@@ -148,7 +148,7 @@ async function isClosed(date) {
 }
 
 // 用「每天一把鎖」確保同一時段不會被兩個人同時約走
-async function createBooking({ customer, service, date, time, durationMin, note, status, createdBy, checkSlots }) {
+async function createBooking({ customer, service, date, time, durationMin, note, status, createdBy, checkSlots, allowOverlap }) {
   const settings = await getSettings();
   const closed = await isClosed(date);
   const start = L.toMs(date, time);
@@ -163,14 +163,14 @@ async function createBooking({ customer, service, date, time, durationMin, note,
       const blocks = await dayBlocks(date, tx);
       const slots = L.availableSlots({ date, durationMin, settings, closed, busy: [...busy, ...blocks] });
       if (!slots.includes(time)) throw new HttpError(409, "這個時段已經無法預約，請選其他時間");
-    } else if (L.overlaps(start, end, busy)) {
-      throw new HttpError(409, "這個時段已經有其他預約");
     }
+    const clash = L.overlaps(start, end, busy);
+    if (!checkSlots && clash && !allowOverlap) throw new HttpError(409, "OVERLAP");
     const ref = db.collection("bookings").doc();
     const b = {
       customerId: customer.id, customerName: customer.name || "", customerPhone: customer.phone || "",
       serviceId: service.id, serviceIds: service.ids || [service.id], serviceName: service.name, date, start, end,
-      status, note: str(note, 500), createdBy, remindedAt: null, createdAt: Date.now(),
+      status, note: str(note, 500), createdBy, remindedAt: null, createdAt: Date.now(), overlap: !!(clash && allowOverlap),
     };
     tx.set(ref, b);
     tx.set(lockRef, { updatedAt: Date.now() });
@@ -424,6 +424,61 @@ const actions = {
     };
   },
 
+  // 打開後台時的彈跳視窗：今天的客人
+  async admin_today() {
+    const today = L.twDate(Date.now());
+    const list = (await dayBookings(today)).filter((b) => b.status !== "cancelled").sort((a, b) => a.start - b.start);
+    const custs = {};
+    const ids = [...new Set(list.map((b) => b.customerId))];
+    if (ids.length) (await db.getAll(...ids.map((id) => db.doc(`customers/${id}`)))).forEach((x) => { if (x.exists) custs[x.id] = x.data(); });
+    return {
+      date: today,
+      bookings: list.map((b) => ({
+        id: b.id, start: b.start, end: b.end, status: b.status, serviceName: b.serviceName, overlap: !!b.overlap,
+        customerName: custs[b.customerId]?.name ?? b.customerName,
+      })),
+    };
+  },
+
+  // 營收：指定期間做了幾位客人、收了多少錢（金額以「服務紀錄」為準）
+  async admin_stats({ from, to }) {
+    const ok = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d);
+    if (!ok(from) || !ok(to) || from > to) throw new HttpError(400, "日期範圍錯誤");
+    if (L.addDays(from, 400) < to) throw new HttpError(400, "一次最多查一年多");
+    const [bks, recs] = await Promise.all([
+      db.collection("bookings").where("date", ">=", from).where("date", "<=", to).get().then(docs),
+      db.collection("records").where("date", ">=", from).where("date", "<=", to).get().then(docs),
+    ]);
+    const done = bks.filter((b) => b.status === "done");
+    const recByBooking = new Set(recs.map((r) => r.bookingId).filter(Boolean));
+    // 一次來店 = 已完成的預約，加上沒有對應預約的服務紀錄（現場直接寫的）
+    const visits = [
+      ...done.map((b) => ({ date: b.date, customerId: b.customerId, service: b.serviceName })),
+      ...recs.filter((r) => !r.bookingId || !done.some((b) => b.id === r.bookingId)).map((r) => ({ date: r.date, customerId: r.customerId, service: r.service })),
+    ];
+    const revenue = recs.reduce((n, r) => n + (Number(r.price) || 0), 0);
+    const days = {};
+    visits.forEach((v) => { (days[v.date] ??= { date: v.date, visits: 0, revenue: 0 }).visits++; });
+    recs.forEach((r) => { (days[r.date] ??= { date: r.date, visits: 0, revenue: 0 }).revenue += Number(r.price) || 0; });
+    const svc = {};
+    recs.forEach((r) => {
+      const k = String(r.service || "").trim() || "其他";
+      const x = (svc[k] ??= { name: k, count: 0, revenue: 0 });
+      x.count++; x.revenue += Number(r.price) || 0;
+    });
+    return {
+      from, to,
+      visits: visits.length,
+      customers: new Set(visits.map((v) => v.customerId)).size,
+      revenue,
+      average: recs.filter((r) => Number(r.price) > 0).length ? Math.round(revenue / recs.filter((r) => Number(r.price) > 0).length) : 0,
+      noShow: bks.filter((b) => b.status === "noshow").length,
+      missingPrice: done.filter((b) => !recs.some((r) => r.bookingId === b.id && Number(r.price) > 0)).length,
+      days: Object.values(days).sort((a, b) => b.date.localeCompare(a.date)),
+      services: Object.values(svc).sort((a, b) => b.revenue - a.revenue || b.count - a.count),
+    };
+  },
+
   async admin_set_status({ bookingId, status, reason }) {
     if (!STATUS[status]) throw new HttpError(400, "狀態錯誤");
     const ref = db.doc(`bookings/${str(bookingId, 100)}`);
@@ -459,11 +514,12 @@ const actions = {
     const b = await createBooking({
       customer, service: svc, date: str(date, 10), time: str(time, 5),
       durationMin: Number(durationMin) || svc.durationMin, note, status: "confirmed", createdBy: "admin", checkSlots: false,
+      allowOverlap: body.allowOverlap === true,
     });
     return { booking: b };
   },
 
-  async admin_move_booking({ bookingId, date, time, notify }) {
+  async admin_move_booking({ bookingId, date, time, notify, allowOverlap }) {
     const ref = db.doc(`bookings/${str(bookingId, 100)}`);
     const cur = (await ref.get()).data();
     if (!cur) throw new HttpError(404, "找不到預約");
@@ -474,8 +530,9 @@ const actions = {
       const lockRef = db.doc(`locks/${date}`);
       await tx.get(lockRef);
       const busy = (await dayBookings(date, tx)).filter((b) => b.id !== ref.id);
-      if (L.overlaps(start, end, busy)) throw new HttpError(409, "這個時段已經有其他預約");
-      tx.update(ref, { date, start, end, remindedAt: null });
+      const clash = L.overlaps(start, end, busy);
+      if (clash && allowOverlap !== true) throw new HttpError(409, "OVERLAP");
+      tx.update(ref, { date, start, end, remindedAt: null, overlap: clash });
       tx.set(lockRef, { updatedAt: Date.now() });
     });
     if (notify) {

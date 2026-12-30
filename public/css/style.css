@@ -82,6 +82,7 @@ textarea { min-height: 76px; resize: vertical; }
 .badge.cancelled { background: #f5dfdc; color: var(--danger); }
 .badge.done { background: #e6e1dc; color: var(--muted); }
 .badge.noshow { background: #3a2f2a; color: #fff; }
+.badge.overlap { background: #e3e0f5; color: #4b3f9a; }
 .badge.warn { background: #fde2dc; color: var(--danger); }
 
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }

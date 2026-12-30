@@ -44,6 +44,40 @@ async function start() {
   $("#login").classList.add("hidden");
   $("#shell").classList.remove("hidden");
   go(page);
+  todayPopup();
+}
+
+// ---------- 打開後台：今天的客人 ----------
+async function todayPopup() {
+  let r;
+  try { r = await api("admin_today"); } catch (_) { return; }
+  const list = r.bookings;
+  const now = Date.now();
+  const left = list.filter((b) => b.end > now && ["pending", "confirmed"].includes(b.status)).length;
+  const pending = list.filter((b) => b.status === "pending").length;
+  sheet(`
+    <div style="text-align:center">
+      <div style="font-size:40px;line-height:1">${list.length ? "💇" : "☕"}</div>
+      <h3 style="margin:8px 0 2px">今天 ${fmtDate(r.date)}</h3>
+      <div style="font-size:28px;font-weight:700;margin:4px 0">共 ${list.length} 位客人</div>
+      ${list.length ? `<div class="muted small">還有 ${left} 位要來${pending ? `・<span style="color:var(--warn)">${pending} 位待確認</span>` : ""}</div>` : `<div class="muted small">今天沒有預約，好好休息～</div>`}
+    </div>
+    ${list.length ? `<div class="card" style="margin-top:12px">${list.map((b) => `
+      <div class="row between" style="padding:6px 0;border-bottom:1px solid var(--line);${b.end <= now ? "opacity:.5" : ""}">
+        <div><b>${twParts(b.start).hm}–${twParts(b.end).hm}</b>　${esc(b.customerName || "（未填姓名）")}
+          <div class="muted small">${esc(b.serviceName)}${b.overlap ? "・插單" : ""}</div></div>
+        <span class="badge ${b.status}">${STATUS[b.status]}</span>
+      </div>`).join("")}</div>` : ""}
+    <button class="btn block" data-close style="margin-top:12px">知道了</button>`);
+}
+
+// 這段時間已經有預約時，問設計師要不要插單（例如染髮等待的空檔）
+async function withOverlap(call) {
+  try { return await call(false); } catch (e) {
+    if (e.code !== "OVERLAP") throw e;
+    if (!confirm("這段時間已經有其他預約。\n\n要「插單」嗎？（例如染髮等待上色的空檔，同時幫另一位客人服務）\n\n插單只有後台能做，客人在 LINE 上還是約不到這段時間。")) return null;
+    return await call(true);
+  }
 }
 async function loadBase() {
   const r = await api("admin_init");
@@ -54,7 +88,7 @@ function go(p) {
   page = p;
   $$("nav.tabs button").forEach((b) => b.classList.toggle("on", b.dataset.page === p));
   $("#app").innerHTML = `<div class="loading">載入中…</div>`;
-  ({ bookings: pageBookings, customers: pageCustomers, works: pageWorks, services: pageServices, settings: pageSettings })[p]()
+  ({ bookings: pageBookings, customers: pageCustomers, stats: pageStats, works: pageWorks, services: pageServices, settings: pageSettings })[p]()
     .catch((e) => { $("#app").innerHTML = `<div class="empty">${esc(e.message)}</div>`; });
 }
 
@@ -115,6 +149,7 @@ function bookingCard(b) {
         <a href="javascript:void 0" data-cust="${esc(b.customerId)}">${esc(b.customerName || "（未填姓名）")}</a>
         ${b.customerPhone ? `<a class="muted" href="tel:${esc(b.customerPhone)}">${esc(b.customerPhone)}</a>` : ""}
         ${b.hasLine ? `<span class="badge">LINE</span>` : ""}
+        ${b.overlap ? `<span class="badge overlap">插單</span>` : ""}
         ${b.noShow ? `<span class="badge warn">⚠️ 爽約 ${b.noShow} 次</span>` : ""}
       </div>
       ${b.note ? `<div class="muted small">備註：${esc(b.note)}</div>` : ""}
@@ -186,7 +221,8 @@ function moveSheet(b) {
   (o, close) => {
     $("#mvSave", o).onclick = async () => {
       try {
-        await api("admin_move_booking", { bookingId: b.id, date: $("#mvDate", o).value, time: $("#mvTime", o).value, notify: !!$("#mvNotify", o)?.checked });
+        const r = await withOverlap((allowOverlap) => api("admin_move_booking", { bookingId: b.id, date: $("#mvDate", o).value, time: $("#mvTime", o).value, notify: !!$("#mvNotify", o)?.checked, allowOverlap }));
+        if (!r) return;
         close(); toast("已改時間"); pageBookings();
       } catch (e) { toast(e.message, 3500); }
     };
@@ -197,7 +233,8 @@ async function newBookingSheet() {
   const { customers } = await api("admin_customers");
   customers.sort((a, b) => (a.name || "").localeCompare(b.name || "", "zh-Hant"));
   sheet(`
-    <h3>新增預約（電話／現場）</h3>
+    <h3>新增預約（電話／現場／插單）</h3>
+    <p class="muted small" style="margin-top:-6px">時間跟其他預約重疊時（例如染髮等待的空檔），會問你要不要插單。</p>
     <label class="f"><span>客人</span>
       <select id="nbCust"><option value="">＋ 新客人</option>
         ${customers.map((c) => `<option value="${esc(c.id)}">${esc(c.name)} ${esc(c.phone)}</option>`).join("")}</select></label>
@@ -224,15 +261,64 @@ async function newBookingSheet() {
     $("#nbSave", o).onclick = async () => {
       const btn = $("#nbSave", o); btn.disabled = true;
       try {
-        await api("admin_create_booking", {
+        const r = await withOverlap((allowOverlap) => api("admin_create_booking", {
           customerId: $("#nbCust", o).value, newName: $("#nbName", o).value, newPhone: $("#nbPhone", o).value,
           serviceIds: chosen(), date: $("#nbDate", o).value, time: $("#nbTime", o).value,
-          durationMin: $("#nbDur", o).value, note: $("#nbNote", o).value,
-        });
-        close(); toast("已建立預約"); go("bookings");
+          durationMin: $("#nbDur", o).value, note: $("#nbNote", o).value, allowOverlap,
+        }));
+        if (!r) { btn.disabled = false; return; }
+        close(); toast(r.booking?.overlap ? "已插單" : "已建立預約"); go("bookings");
       } catch (e) { toast(e.message, 3500); btn.disabled = false; }
     };
   });
+}
+
+// ---------- 營收 ----------
+let statsRange = "month";
+function rangeOf(k) {
+  const t = twToday(), [y, m] = t.split("-").map(Number);
+  const first = (yy, mm) => `${yy}-${String(mm).padStart(2, "0")}-01`;
+  const lastOf = (yy, mm) => addDays(mm === 12 ? first(yy + 1, 1) : first(yy, mm + 1), -1);
+  if (k === "today") return [t, t];
+  if (k === "week") return [addDays(t, -((weekdayOf(t) + 6) % 7)), t];
+  if (k === "month") return [first(y, m), t];
+  if (k === "lastMonth") { const [yy, mm] = m === 1 ? [y - 1, 12] : [y, m - 1]; return [first(yy, mm), lastOf(yy, mm)]; }
+  if (k === "year") return [`${y}-01-01`, t];
+  return null;
+}
+async function pageStats(from, to) {
+  if (!from) [from, to] = rangeOf(statsRange) || rangeOf("month");
+  const r = await api("admin_stats", { from, to });
+  const money = (n) => "$" + Number(n || 0).toLocaleString();
+  $("#app").innerHTML = `
+    <div class="row wrap" style="margin-bottom:8px">
+      ${[["today", "今天"], ["week", "本週"], ["month", "本月"], ["lastMonth", "上個月"], ["year", "今年"]].map(([k, t]) =>
+        `<button class="btn sm ${statsRange === k ? "" : "ghost"}" data-r="${k}">${t}</button>`).join("")}
+    </div>
+    <div class="row" style="margin-bottom:10px">
+      <input type="date" id="stFrom" value="${from}" class="grow"><span class="muted">到</span><input type="date" id="stTo" value="${to}" class="grow">
+      <button class="btn ghost sm" id="stGo">查詢</button>
+    </div>
+    <div class="card stats">
+      <div><b>${r.visits}</b><span>服務人次</span></div>
+      <div><b>${r.customers}</b><span>不同客人</span></div>
+      <div><b>${money(r.revenue)}</b><span>總收費</span></div>
+      <div><b>${money(r.average)}</b><span>平均客單價</span></div>
+      <div><b style="${r.noShow ? "color:var(--danger)" : ""}">${r.noShow}</b><span>沒來</span></div>
+    </div>
+    ${r.missingPrice ? `<div class="card small" style="background:#fbefd6">⚠️ 有 ${r.missingPrice} 筆已完成的預約還沒填金額，沒算進總收費。到「預約 → 過去 60 天」按「寫紀錄」補上金額。</div>` : ""}
+    <p class="muted small" style="margin:4px 4px 10px">金額以「服務紀錄」裡填的為準。按「完成」後跳出的紀錄，金額會先帶入價目表價格，可以直接改成實收金額。</p>
+    ${r.services.length ? `<h2>各項目</h2><div class="card">${r.services.map((x) => `
+      <div class="row between" style="padding:5px 0;border-bottom:1px solid var(--line)"><span>${esc(x.name)}　<span class="muted small">${x.count} 次</span></span><b>${money(x.revenue)}</b></div>`).join("")}</div>` : ""}
+    <h2>每日明細</h2>
+    ${r.days.length ? `<div class="card">${r.days.map((d) => `
+      <div class="row between" style="padding:5px 0;border-bottom:1px solid var(--line)"><span>${fmtDate(d.date)}　<span class="muted small">${d.visits} 位</span></span><b>${money(d.revenue)}</b></div>`).join("")}</div>` : `<div class="empty">這段期間還沒有紀錄</div>`}`;
+  $$("[data-r]").forEach((b) => b.addEventListener("click", () => { statsRange = b.dataset.r; go("stats"); }));
+  $("#stGo").onclick = () => {
+    statsRange = "custom";
+    $("#app").innerHTML = `<div class="loading">載入中…</div>`;
+    pageStats($("#stFrom").value, $("#stTo").value).catch((e) => toast(e.message));
+  };
 }
 
 // ---------- 客人 ----------
@@ -327,7 +413,8 @@ async function customerSheet(id) {
 }
 
 function recordSheet(customerId, rec = null, booking = null) {
-  const r = rec || { date: booking ? booking.date : twToday(), service: booking?.serviceName || "", formula: "", price: null, note: "", photos: [] };
+  const listPrice = booking ? (booking.serviceIds || []).map((id) => services.find((s) => s.id === id)?.price).filter((x) => x != null) : [];
+  const r = rec || { date: booking ? booking.date : twToday(), service: booking?.serviceName || "", formula: "", price: listPrice.length ? listPrice.reduce((a, b) => a + Number(b), 0) : null, note: "", photos: [] };
   let photos = [...(r.photos || [])];
   const removed = [];
   sheet(`
