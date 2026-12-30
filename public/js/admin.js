@@ -588,6 +588,8 @@ async function pageSettings() {
       <label class="f"><span>預約前幾小時內不能線上取消（0＝隨時都能取消）</span><input type="number" id="sCancel" min="0" value="${s.cancelHours ?? 24}"></label>
       <label class="row small"><input type="checkbox" id="sAuto" ${s.autoConfirm ? "checked" : ""}> 客人預約後自動成立（不勾＝需要我確認）</label>
     </div>
+    <h2>LINE 連線</h2>
+    <div class="card small" id="lineStatus">檢查中…</div>
     <h2>LINE 訊息</h2>
     <div class="card">
       <div id="quota" class="small muted">查詢本月用量中…</div>
@@ -605,12 +607,42 @@ async function pageSettings() {
       </div>
       ${closed.map((c) => `<div class="row between" style="margin-top:10px"><span>${fmtDate(c.date)} ${esc(c.note)}</span><button class="btn danger sm" data-cd="${c.date}">移除</button></div>`).join("")}
     </div>
-    <h2>連結</h2>
+    <h2>圖文選單設定</h2>
     <div class="card small">
-      客人預約頁（放在 LINE 圖文選單）：<br><code>${esc(liff)}</code><br><br>
-      其他分頁：在後面加上 <code>?page=mine</code>（我的預約）、<code>?page=works</code>（作品集）、<code>?page=price</code>（價目表）
+      ${liffId ? `客人預約頁（放在 LINE 圖文選單）：<br><code>${esc(liff)}</code><br><br>
+      其他分頁：在後面加上 <code>?page=mine</code>（我的預約）、<code>?page=works</code>（作品集）、<code>?page=price</code>（價目表）` : `
+      在 LINE 官方帳號的圖文選單，按鈕的「動作」選「<b>文字</b>」，填入下面的文字。客人點了會自動傳出這段文字，系統就會回覆他的專屬連結：
+      <div style="margin-top:6px">線上預約 → <code>預約</code><br>我的預約 → <code>我的預約</code><br>作品集 → <code>作品集</code><br>價目表 → <code>價目表</code></div>
+      <div class="muted" style="margin-top:6px">客人直接在聊天室打這些字也可以。回覆不會用到每月免費訊息額度。</div>`}
     </div>
     <button class="btn ghost block" id="logout" style="margin-top:20px">登出</button>`;
+
+  const drawLine = async () => {
+    const el = $("#lineStatus");
+    let st;
+    try { st = await api("admin_line_status"); } catch (e) { if (el) el.textContent = e.message; return; }
+    if (!el) return;
+    const ok = (b) => (b ? "✅" : "❌");
+    el.innerHTML = `
+      <div>${ok(st.hasSecret && st.tokenOk)} 官方帳號連線${st.hasSecret ? (st.tokenOk ? "" : "（Channel secret 不正確）") : "（GitHub 還沒設定 LINE_CHANNEL_SECRET）"}</div>
+      ${st.mode === "link" ? `<div style="margin-top:4px">${ok(st.lastWebhookAt)} Webhook ${st.lastWebhookAt ? `（最後收到：${fmtWhen(st.lastWebhookAt)}）` : "（還沒收到，請把官方帳號的 Webhook 網址改成下面這個）"}</div>
+      <div style="margin:4px 0 0 22px"><code style="word-break:break-all">${esc(st.webhookUrl)}</code> <button class="btn ghost sm" id="cpHook">複製</button></div>` : ""}
+      <div style="margin-top:4px">${ok(st.adminBound)} 我的 LINE 已綁定（收新預約通知）${st.adminBoundAt ? `・${fmtWhen(st.adminBoundAt)}` : ""}</div>
+      <button class="btn sm" id="bindBtn" style="margin-top:10px">${st.adminBound ? "重新綁定我的 LINE" : "綁定我的 LINE"}</button>
+      <div id="bindBox"></div>`;
+    $("#cpHook")?.addEventListener("click", () => navigator.clipboard?.writeText(st.webhookUrl).then(() => toast("已複製")));
+    $("#bindBtn").onclick = async () => {
+      try {
+        const { code } = await api("admin_line_bind_code");
+        $("#bindBox").innerHTML = `<div class="card" style="margin-top:10px;background:var(--accent-soft)">
+          用<b>你自己的 LINE</b>，到這個官方帳號的聊天室傳：<div style="font-size:24px;font-weight:700;margin:6px 0">綁定 ${code}</div>
+          <span class="muted">15 分鐘內有效。傳完收到「綁定完成」後，按下面重新整理。</span><br>
+          <button class="btn ghost sm" id="bindRe" style="margin-top:6px">重新整理狀態</button></div>`;
+        $("#bindRe").onclick = drawLine;
+      } catch (e) { toast(e.message); }
+    };
+  };
+  drawLine();
 
   api("admin_quota").then(({ quota: q }) => {
     const el = $("#quota");

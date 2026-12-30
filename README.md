@@ -79,6 +79,12 @@ Actions → 「部署到 Firebase」→ Run workflow。完成後摘要會列出�
 | 作品集 | `https://liff.line.me/<LIFF ID>?page=works` |
 | 價目表 | `https://liff.line.me/<LIFF ID>?page=price` |
 
+### 沒有 LIFF 的做法（官方帳號的 Provider 不在自己手上時）
+不設定 `LIFF_ID` 就會改用這個模式：
+1. 官方帳號 Manager →「設定 → Messaging API」→ Webhook 網址填 `https://<專案ID>.web.app/webhook`（「回應設定」的 Webhook 要開）。
+2. 圖文選單按鈕動作選「文字」：`預約`、`我的預約`、`作品集`、`價目表`。客人點了，系統會回覆他的專屬連結（180 天有效，回覆不算訊息額度）。
+3. 後台「設定 → LINE 連線」→「綁定我的 LINE」，用設計師自己的 LINE 傳「綁定 123456」，之後就會收到新預約通知。
+
 ### 5. 開始使用
 設計師打開 `https://<專案ID>.web.app/admin.html` 登入（第一次登入會放入預設價目），到「設定」填店名、地址、營業時間。
 

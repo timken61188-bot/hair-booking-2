@@ -1,4 +1,5 @@
-// 客人端（在 LINE 裡用 LIFF 開啟）
+// 客人端（在 LINE 裡用 LIFF 開啟；沒有 LIFF 時，用聊天室回覆的專屬連結開啟）
+const NEED_LINK = "這個連結已失效。\n請到官方帳號聊天室，點選單的「線上預約」或傳「預約」，會收到新的預約連結。";
 let idToken = null;
 let me = null;          // { customer, bookings }
 let settings = null;
@@ -15,6 +16,7 @@ async function api(action, data = {}) {
     return await callApi(action, { idToken, ...data });
   } catch (e) {
     if (e.code === "LINE_LOGIN_EXPIRED") { liff.logout(); liff.login({ redirectUri: location.href }); throw new Error("重新登入中…"); }
+    if (e.code === "LINK_EXPIRED") { try { localStorage.removeItem("bookLink"); } catch (_) {} throw new Error(NEED_LINK); }
     throw e;
   }
 }
@@ -27,17 +29,28 @@ async function init() {
     $("#shopSub").textContent = settings.designerName ? `設計師 ${settings.designerName}` : "";
     document.title = settings.shopName + "｜線上預約";
 
-    await liff.init({ liffId: pub.liffId });
-    if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
-    idToken = liff.getIDToken();
-    const q = new URLSearchParams(location.search).get("page");
+    const qs = new URLSearchParams(location.search);
+    let link = qs.get("t");
+    try { if (link) localStorage.setItem("bookLink", link); else link = localStorage.getItem("bookLink"); } catch (_) {}
+    if (link) {
+      idToken = "lk." + link;
+      // 網址列不留連結，避免截圖或轉傳時外流
+      if (qs.has("t")) { qs.delete("t"); history.replaceState(null, "", location.pathname + (qs.toString() ? "?" + qs : "")); }
+    } else if (pub.liffId) {
+      await liff.init({ liffId: pub.liffId });
+      if (!liff.isLoggedIn()) { liff.login({ redirectUri: location.href }); return; }
+      idToken = liff.getIDToken();
+    } else {
+      throw new Error("請到官方帳號聊天室，點選單的「線上預約」或傳「預約」，會收到你的專屬預約連結。");
+    }
+    const q = qs.get("page");
     if (["book", "mine", "works", "price"].includes(q)) page = q;
     me = await api("me");
 
     $$("nav.tabs button").forEach((b) => b.addEventListener("click", () => go(b.dataset.page)));
     go(page);
   } catch (e) {
-    $("#app").innerHTML = `<div class="empty">${esc(e.message)}<br><br><button class="btn ghost sm" onclick="location.reload()">重新整理</button></div>`;
+    $("#app").innerHTML = `<div class="empty" style="white-space:pre-line">${esc(e.message)}<br><br><button class="btn ghost sm" onclick="location.reload()">重新整理</button></div>`;
   }
 }
 

@@ -6,6 +6,13 @@
     ],
     "rewrites": [
       {
+        "source": "/webhook",
+        "function": {
+          "functionId": "webhook",
+          "region": "asia-east1"
+        }
+      },
+      {
         "source": "/api",
         "function": {
           "functionId": "api",

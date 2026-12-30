@@ -15,7 +15,35 @@ setGlobalOptions({ region: "asia-east1", maxInstances: 5 });
 const env = (k) => (process.env[k] || "").trim();
 const LIFF_ID = () => env("LIFF_ID");
 const LIFF_URL = () => (LIFF_ID() ? `https://liff.line.me/${LIFF_ID()}` : "");
-const ADMIN_LINE = () => (env("ADMIN_LINE_USER_ID").startsWith("U") ? env("ADMIN_LINE_USER_ID") : "");
+// 設計師的 LINE ID：優先用設計師在聊天室傳綁定碼綁定的，沒有才用部署設定
+let adminCache = { id: null, at: 0 };
+async function adminLine() {
+  if (adminCache.id !== null && Date.now() - adminCache.at < 60e3) return adminCache.id;
+  const d = (await db.doc("config/line").get()).data() || {};
+  const id = (d.adminUserId || "").startsWith("U") ? d.adminUserId : (env("ADMIN_LINE_USER_ID").startsWith("U") ? env("ADMIN_LINE_USER_ID") : "");
+  adminCache = { id, at: Date.now() };
+  return id;
+}
+
+// 沒有 LIFF 時：客人在聊天室傳「預約」，系統回覆一個只屬於他的連結（簽章後 180 天有效）
+const SITE_URL = () => `https://${PROJECT_ID}.web.app/`;
+const linkKey = () => crypto.createHmac("sha256", env("LINE_CHANNEL_SECRET") || env("ADMIN_PASSWORD")).update("customer-link").digest();
+function makeLink(userId) {
+  const exp = Date.now() + 180 * 86400e3;
+  const sig = crypto.createHmac("sha256", linkKey()).update(`${userId}.${exp}`).digest("hex").slice(0, 32);
+  return `${userId}.${exp}.${sig}`;
+}
+function readLink(t) {
+  const [userId, exp, sig] = String(t || "").split(".");
+  if (!/^U[0-9a-f]{32}$/.test(userId || "") || !exp || !sig || Number(exp) < Date.now()) return null;
+  const good = crypto.createHmac("sha256", linkKey()).update(`${userId}.${exp}`).digest("hex").slice(0, 32);
+  return sameText(sig, good) ? userId : null;
+}
+function bookUrl(userId, page = "") {
+  if (LIFF_ID()) return `https://liff.line.me/${LIFF_ID()}${page ? "?page=" + page : ""}`;
+  if (!userId) return "";
+  return `${SITE_URL()}?t=${makeLink(userId)}${page ? "&page=" + page : ""}`;
+}
 
 class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
@@ -72,6 +100,12 @@ async function lineQuota() {
 
 async function verifyLine(idToken) {
   if (!idToken) throw new HttpError(401, "請用 LINE 開啟");
+  if (String(idToken).startsWith("lk.")) {
+    const userId = readLink(String(idToken).slice(3));
+    if (!userId) throw new HttpError(401, "LINK_EXPIRED");
+    const c = (await db.doc(`customers/L_${userId}`).get()).data() || {};
+    return { userId, name: c.lineName || "", picture: c.pictureUrl || "" };
+  }
   const r = await fetch("https://api.line.me/oauth2/v2.1/verify", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
@@ -88,7 +122,7 @@ async function getCustomer(idToken) {
   const snap = await ref.get();
   if (snap.exists) {
     const c = snap.data();
-    if (c.lineName !== line.name || c.pictureUrl !== line.picture) {
+    if (line.name && (c.lineName !== line.name || c.pictureUrl !== line.picture)) {
       await ref.update({ lineName: line.name, pictureUrl: line.picture });
     }
     return { id: ref.id, ...c, lineName: line.name };
@@ -327,9 +361,9 @@ const actions = {
     });
     const when = L.twLabel(b.start);
     await push(c.lineUserId, settings.autoConfirm
-      ? `✅ 預約成功！\n${when}\n${svc.name}\n\n${settings.shopName}${settings.address ? "\n📍 " + settings.address : ""}\n\n如需取消請在預約前 ${settings.cancelHours} 小時到「我的預約」操作${LIFF_URL() ? "\n" + LIFF_URL() + "?page=mine" : ""}`
+      ? `✅ 預約成功！\n${when}\n${svc.name}\n\n${settings.shopName}${settings.address ? "\n📍 " + settings.address : ""}\n\n如需取消請在預約前 ${settings.cancelHours} 小時到「我的預約」操作${bookUrl(c.lineUserId, "mine") ? "\n" + bookUrl(c.lineUserId, "mine") : ""}`
       : `📩 已收到你的預約，設計師確認後會再通知你\n${when}\n${svc.name}`);
-    await push(ADMIN_LINE(), `🔔 新預約${settings.autoConfirm ? "" : "（待確認）"}\n${when}\n${svc.name}\n${name}　${phone}${b.note ? "\n備註：" + b.note : ""}`);
+    await push(await adminLine(), `🔔 新預約${settings.autoConfirm ? "" : "（待確認）"}\n${when}\n${svc.name}\n${name}　${phone}${b.note ? "\n備註：" + b.note : ""}`);
     return { booking: bookingView(b) };
   },
 
@@ -348,7 +382,7 @@ const actions = {
     await push(c.lineUserId, st.autoConfirm
       ? `🔁 改期成功！\n${L.twLabel(now.start)}\n${now.serviceName}`
       : `🔁 已收到你的改期申請，設計師確認後會再通知你\n新時間：${L.twLabel(now.start)}\n${now.serviceName}`);
-    await push(ADMIN_LINE(), `🔁 客人改期${st.autoConfirm ? "" : "（待確認）"}\n${L.twLabel(old.start)} → ${L.twLabel(now.start)}\n${now.serviceName}\n${c.name}　${c.phone}`);
+    await push(await adminLine(), `🔁 客人改期${st.autoConfirm ? "" : "（待確認）"}\n${L.twLabel(old.start)} → ${L.twLabel(now.start)}\n${now.serviceName}\n${c.name}　${c.phone}`);
     return { booking: bookingView(now) };
   },
 
@@ -364,7 +398,7 @@ const actions = {
       throw new HttpError(400, `預約前 ${st.cancelHours} 小時內無法線上取消，請直接傳訊息給設計師`);
     }
     await ref.update({ status: "cancelled" });
-    await push(ADMIN_LINE(), `❌ 客人取消預約\n${L.twLabel(b.start)}\n${b.serviceName}\n${c.name}　${c.phone}`);
+    await push(await adminLine(), `❌ 客人取消預約\n${L.twLabel(b.start)}\n${b.serviceName}\n${c.name}　${c.phone}`);
     return { ok: true };
   },
 
@@ -491,7 +525,7 @@ const actions = {
       const s = await getSettings();
       await push(c.lineUserId, `✅ 設計師已確認你的預約\n${L.twLabel(b.start)}\n${b.serviceName}\n\n${s.shopName}${s.address ? "\n📍 " + s.address : ""}${s.cancelHours > 0 ? `\n\n如需取消請在預約前 ${s.cancelHours} 小時操作，之後請直接傳訊息給我` : ""}`);
     } else if (status === "cancelled" && b.start > Date.now()) {
-      await push(c.lineUserId, `很抱歉，你 ${L.twLabel(b.start)} 的預約（${b.serviceName}）已取消${reason ? "\n原因：" + str(reason, 300) : ""}\n\n歡迎重新預約其他時間 🙏${LIFF_URL() ? "\n" + LIFF_URL() : ""}`);
+      await push(c.lineUserId, `很抱歉，你 ${L.twLabel(b.start)} 的預約（${b.serviceName}）已取消${reason ? "\n原因：" + str(reason, 300) : ""}\n\n歡迎重新預約其他時間 🙏${bookUrl(c.lineUserId) ? "\n" + bookUrl(c.lineUserId) : ""}`);
     }
     return { ok: true };
   },
@@ -687,6 +721,24 @@ const actions = {
     await db.doc(`blocks/${str(id, 100)}`).delete();
     return { ok: true };
   },
+  // LINE 連線狀態（設定頁用）
+  async admin_line_status() {
+    const d = (await db.doc("config/line").get()).data() || {};
+    const tokenOk = !!(await lineToken());
+    return {
+      mode: LIFF_ID() ? "liff" : "link",
+      hasSecret: !!env("LINE_CHANNEL_SECRET"), tokenOk,
+      adminBound: !!(await adminLine()), adminBoundAt: d.adminBoundAt || null,
+      webhookUrl: `${SITE_URL()}webhook`, lastWebhookAt: d.lastWebhookAt || null,
+    };
+  },
+  // 設計師綁定 LINE：後台產生 6 位數，設計師在官方帳號聊天室傳「綁定 123456」
+  async admin_line_bind_code() {
+    const code = String(crypto.randomInt(100000, 1000000));
+    await db.doc("config/line").set({ bindCode: code, bindExp: Date.now() + 15 * 60e3 }, { merge: true });
+    return { code };
+  },
+
   async admin_quota() {
     return { quota: await lineQuota() };
   },
@@ -720,6 +772,96 @@ exports.api = onRequest({ cors: true, memory: "512MiB" }, async (req, res) => {
   }
 });
 
+// ---------- LINE Webhook：客人在聊天室傳關鍵字，回覆專屬連結 ----------
+const KEYWORDS = [
+  [["預約", "線上預約", "我要預約", "預約服務"], "", "線上預約", "選服務、日期和時段，馬上預約 💇"],
+  [["我的預約", "查詢預約", "改期", "取消預約", "預約查詢"], "mine", "我的預約", "查看、改期或取消你的預約"],
+  [["作品集", "作品"], "works", "作品集", "看看最近的作品"],
+  [["價目表", "價格", "價錢", "價目", "價位"], "price", "價目表", "服務項目與價格"],
+];
+async function reply(replyToken, messages) {
+  const token = await lineToken();
+  if (!token || !replyToken) return;
+  const r = await fetch("https://api.line.me/v2/bot/message/reply", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: JSON.stringify({ replyToken, messages }),
+  });
+  if (!r.ok) console.error("LINE reply failed", r.status, await r.text());
+}
+function linkBubble(title, desc, url, shop) {
+  return {
+    type: "flex", altText: `${title}：${url}`,
+    contents: {
+      type: "bubble", size: "kilo",
+      body: { type: "box", layout: "vertical", spacing: "sm", contents: [
+        { type: "text", text: shop || "預約", size: "xs", color: "#8a7f78" },
+        { type: "text", text: title, weight: "bold", size: "lg" },
+        { type: "text", text: desc, size: "sm", color: "#666666", wrap: true },
+      ] },
+      footer: { type: "box", layout: "vertical", contents: [
+        { type: "button", style: "primary", color: "#b5805e", action: { type: "uri", label: `打開${title}`, uri: url } },
+      ] },
+    },
+  };
+}
+// 第一次互動時，把客人的 LINE 名稱、頭像存起來
+async function rememberCustomer(userId) {
+  const ref = db.doc(`customers/L_${userId}`);
+  const snap = await ref.get();
+  let prof = {};
+  const token = await lineToken();
+  if (token) {
+    const r = await fetch(`https://api.line.me/v2/bot/profile/${userId}`, { headers: { Authorization: `Bearer ${token}` } });
+    if (r.ok) prof = await r.json();
+  }
+  const lineName = prof.displayName || "", pictureUrl = prof.pictureUrl || "";
+  if (!snap.exists) {
+    await ref.set({ lineUserId: userId, lineName, pictureUrl, name: lineName, phone: "", note: "", createdAt: Date.now() });
+  } else if (lineName && (snap.data().lineName !== lineName || snap.data().pictureUrl !== pictureUrl)) {
+    await ref.update({ lineName, pictureUrl });
+  }
+}
+async function handleEvent(ev) {
+  const userId = ev.source?.userId;
+  if (ev.type !== "message" || ev.message?.type !== "text" || ev.source?.type !== "user" || !userId) return;
+  const text = String(ev.message.text || "").trim().replace(/\s+/g, " ");
+
+  const bind = /^綁定\s?(\d{6})$/.exec(text);
+  if (bind) {
+    const ref = db.doc("config/line");
+    const d = (await ref.get()).data() || {};
+    if (d.bindCode && d.bindCode === bind[1] && Date.now() < d.bindExp) {
+      await ref.set({ adminUserId: userId, adminBoundAt: Date.now(), bindCode: null, bindExp: 0 }, { merge: true });
+      adminCache = { id: null, at: 0 };
+      await reply(ev.replyToken, [{ type: "text", text: "✅ 綁定完成！\n之後有新預約、客人改期或取消，都會傳到這裡；每晚 8 點也會收到隔天行程。" }]);
+    } else {
+      await reply(ev.replyToken, [{ type: "text", text: "綁定碼不正確或已過期，請到後台「設定 → LINE 連線」重新產生。" }]);
+    }
+    return;
+  }
+
+  const hit = KEYWORDS.find(([words]) => words.includes(text));
+  if (!hit) return; // 其他訊息交給設計師自己回（聊天、自動回應不受影響）
+  await rememberCustomer(userId);
+  const settings = await getSettings();
+  await reply(ev.replyToken, [linkBubble(hit[2], hit[3], bookUrl(userId, hit[1]), settings.shopName)]);
+}
+
+exports.webhook = onRequest({ memory: "256MiB" }, async (req, res) => {
+  if (req.method !== "POST") { res.status(200).send("ok"); return; }
+  const secret = env("LINE_CHANNEL_SECRET");
+  const sig = req.get("x-line-signature") || "";
+  const good = secret && req.rawBody ? crypto.createHmac("sha256", secret).update(req.rawBody).digest("base64") : "";
+  if (!good || !sameText(sig, good)) { res.status(401).send("bad signature"); return; }
+  const events = (req.body && req.body.events) || [];
+  try {
+    await db.doc("config/line").set({ lastWebhookAt: Date.now() }, { merge: true });
+    for (const ev of events) await handleEvent(ev).catch((e) => console.error("webhook event", e));
+  } catch (e) { console.error("webhook", e); }
+  res.status(200).send("ok");
+});
+
 // 每天晚上 8 點：提醒明天的客人，並把明天行程傳給設計師
 exports.dailyReminder = onSchedule({ schedule: "0 20 * * *", timeZone: "Asia/Taipei" }, async () => {
   const tomorrow = L.addDays(L.twDate(Date.now()), 1);
@@ -733,9 +875,10 @@ exports.dailyReminder = onSchedule({ schedule: "0 20 * * *", timeZone: "Asia/Tai
     await push(c.lineUserId, `⏰ 預約提醒\n明天 ${L.twLabel(b.start)}\n${b.serviceName}\n\n${settings.shopName}${settings.address ? "\n📍 " + settings.address : ""}\n\n期待見到你！如需更改請直接回覆訊息 🙏`);
     await db.doc(`bookings/${b.id}`).update({ remindedAt: Date.now() });
   }
-  if (active.length && ADMIN_LINE() && settings.dailySummary !== false) {
+  const adminId = await adminLine();
+  if (active.length && adminId && settings.dailySummary !== false) {
     const lines = active.map((b) => `${L.twTime(b.start)} ${names[b.id]}｜${b.serviceName}${b.status === "pending" ? "（待確認）" : ""}`);
-    await push(ADMIN_LINE(), `📅 明天（${tomorrow.slice(5).replace("-", "/")}）共 ${lines.length} 位\n\n${lines.join("\n")}`);
+    await push(adminId, `📅 明天（${tomorrow.slice(5).replace("-", "/")}）共 ${lines.length} 位\n\n${lines.join("\n")}`);
   }
 });
 
@@ -759,7 +902,7 @@ exports.revisitReminder = onSchedule({ schedule: "0 11 * * *", timeZone: "Asia/T
     const c = (await db.doc(`customers/${b.customerId}`).get()).data() || {};
     if (!c.lineUserId) continue;
     const weeks = Math.round(days / 7);
-    await push(c.lineUserId, `嗨 ${c.name || ""}～距離上次${b.serviceName}已經 ${weeks} 週囉 💇\n\n想整理一下的話，可以直接預約喔！${LIFF_URL() ? "\n" + LIFF_URL() : ""}`);
+    await push(c.lineUserId, `嗨 ${c.name || ""}～距離上次${b.serviceName}已經 ${weeks} 週囉 💇\n\n想整理一下的話，可以直接預約喔！${bookUrl(c.lineUserId) ? "\n" + bookUrl(c.lineUserId) : ""}`);
     await db.doc(`bookings/${b.id}`).update({ revisitSentAt: Date.now() });
     remaining--;
   }
